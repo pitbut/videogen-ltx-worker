@@ -71,31 +71,33 @@ try:
     t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
     t2v.vae.enable_tiling()
     i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
+    vram = torch.cuda.get_device_properties(0).total_memory / 2**30
+    OFFLOAD = vram < 70 or os.environ.get("OFFLOAD") == "1"
+    _active = [None]
+
+
+    def pick(pipe):
+        """Конвейеры делят веса; хуки выгрузки на CPU ставим на тот, что нужен сейчас."""
+        if OFFLOAD and _active[0] is not pipe:
+            pipe.enable_model_cpu_offload()
+            _active[0] = pipe
+        return pipe
+
+
+    if OFFLOAD:
+        pick(t2v)
+        mode_info = "cpu-offload"
+    else:
+        log("перенос на GPU…")
+        t2v.to("cuda")
+        mode_info = "full-gpu"
+    log(f"готов за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, {mode_info}")
+    log("перенос на GPU / запуск обработчика")
 except BaseException as e:
     import traceback
     log("ОШИБКА ЗАПУСКА: " + "".join(traceback.format_exception(e))[-6000:])
     raise
 
-vram = torch.cuda.get_device_properties(0).total_memory / 2**30
-OFFLOAD = vram < 70 or os.environ.get("OFFLOAD") == "1"
-_active = [None]
-
-
-def pick(pipe):
-    """Конвейеры делят веса; хуки выгрузки на CPU ставим на тот, что нужен сейчас."""
-    if OFFLOAD and _active[0] is not pipe:
-        pipe.enable_model_cpu_offload()
-        _active[0] = pipe
-    return pipe
-
-
-if OFFLOAD:
-    pick(t2v)
-    mode_info = "cpu-offload"
-else:
-    t2v.to("cuda")
-    mode_info = "full-gpu"
-log(f"готов за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, {mode_info}")
 
 # distilled: CFG/STG/modality-guidance выключены — один проход модели на шаг
 DISTILLED = dict(sigmas=DISTILLED_SIGMA_VALUES, guidance_scale=1.0, audio_guidance_scale=1.0,
