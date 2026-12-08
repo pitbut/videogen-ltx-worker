@@ -25,11 +25,14 @@ REPO = os.environ.get("MODEL_ID", "Lightricks/LTX-2.5-Diffusers")
 FPS = 24.0
 
 t0 = time.time()
-# transformer_full — недистиллированная dev-версия (+~44 ГБ), нам не нужна
-path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=["transformer_full/*"])
+# В репозитории лишнее: dev-трансформер, дубли шардов (index ссылается на 4-шардовый трансформер и
+# 2-шардовые connectors), prompt-enhancer, LoRA, апскейлеры. Качаем только нужное (~66 ГБ из ~170).
+IGNORE = ["transformer_full/*", "transformer/*-of-00008.safetensors", "connectors/diffusion_pytorch_model.safetensors",
+          "prompt_enhancer/*", "*lora*", "latent_upsampler/*", "temporal_latent_upsampler/*"]
+path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE)
 print(f"[worker] веса готовы за {time.time() - t0:.0f} с", flush=True)
 
-t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
+t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16, prompt_enhancer=None)
 # трансформер 22B: храним в fp8, считаем в bf16 — ~22 ГБ вместо ~44
 t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
 t2v.vae.enable_tiling()

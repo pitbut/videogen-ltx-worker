@@ -1,6 +1,6 @@
 # LTX-2.5 есть только в основной ветке diffusers (релиза ещё нет) — закреплён коммит от 2026-12-07
 diffusers @ git+https://github.com/huggingface/diffusers@e502c0c5da3d25121e17942b795197dcfdb10bad
-transformers>=4.57
+transformers==5.27.0  # Gemma 4 (текстовый энкодер LTX-2.5)
 accelerate>=1.1
 huggingface_hub>=0.34
 hf_transfer
