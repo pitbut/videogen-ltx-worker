@@ -36,6 +36,15 @@ def sysinfo() -> str:
             f"/tmp свободно {shutil.disk_usage('/tmp').free / 2**30:.0f} ГБ")
 
 
+# Падения на уровне C/CUDA (segfault) не дают Python-исключения: faulthandler пишет стек в файл
+# на Volume, а следующий запуск отправляет его в журнал сайта.
+import faulthandler
+CRASH = os.path.join(VOL if os.path.isdir(VOL) else "/tmp", f"crash-{os.environ.get('RUNPOD_POD_ID', 'x')}.log")
+if os.path.exists(CRASH) and os.path.getsize(CRASH):
+    log("ПРОШЛЫЙ ЗАПУСК УПАЛ:\n" + open(CRASH, errors="replace").read()[-6000:])
+_crash_f = open(CRASH, "w")
+faulthandler.enable(file=_crash_f, all_threads=False)
+
 try:
     log("старт: " + sysinfo())
     import runpod
