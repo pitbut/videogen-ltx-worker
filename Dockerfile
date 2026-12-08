@@ -4,6 +4,7 @@
 FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 HF_HUB_ENABLE_HF_TRANSFER=1
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /models
 WORKDIR /app
 COPY requirements.txt constraints.txt ./
 RUN pip install -c constraints.txt -r requirements.txt \

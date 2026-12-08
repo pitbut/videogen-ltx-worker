@@ -7,8 +7,12 @@ seed, image_b64, callback_url. steps игнорируется: distilled-мод�
 import base64, io, os, tempfile, time, traceback
 
 VOL = "/runpod-volume"
-if os.path.isdir(VOL):
-    os.environ.setdefault("HF_HOME", f"{VOL}/hf")
+# Global volume (RunPod) — объектное хранилище без блокировок и атомарного rename, поэтому кэш
+# Hugging Face держим на локальном диске контейнера, а на том кладём готовую копию весов.
+LOCAL = "/models"
+GV_DIR = os.path.join(VOL, "ltx-2.5-diffusers")
+GV_DONE = os.path.join(GV_DIR, ".complete")
+os.environ.setdefault("HF_HOME", f"{LOCAL}/hf")
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
@@ -74,11 +78,30 @@ try:
 
     def _progress():
         while not _done.wait(60):
-            log(f"загрузка весов, {time.time() - t0:.0f} с: " + sysinfo())
+            du = shutil.disk_usage(LOCAL if os.path.isdir(LOCAL) else "/").used / 2**30
+            log(f"загрузка весов, {time.time() - t0:.0f} с, локальный диск занят {du:.0f} ГБ: " + sysinfo())
     threading.Thread(target=_progress, daemon=True).start()
-    path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE)
+    if os.path.exists(GV_DONE):
+        path = GV_DIR   # уже лежат на томе — читаем оттуда
+    else:
+        local = os.path.join(LOCAL, "ltx-2.5-diffusers")
+        path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE, local_dir=local)
+        log(f"скачано на локальный диск за {time.time() - t0:.0f} с, копирую на том: " + sysinfo())
+        if os.path.isdir(VOL):
+            n = 0
+            for root, _, files in os.walk(local):
+                if "/.cache" in root or root.endswith(".cache"):
+                    continue
+                for f in files:
+                    src = os.path.join(root, f)
+                    dst = os.path.join(GV_DIR, os.path.relpath(src, local))
+                    os.makedirs(os.path.dirname(dst), exist_ok=True)
+                    shutil.copyfile(src, dst)   # без copy2: права/время том не хранит
+                    n += 1
+            open(GV_DONE, "w").write(time.strftime("%F %T"))   # метка — последней
+            log(f"скопировано на том {n} файлов за {time.time() - t0:.0f} с")
     _done.set()
-    log(f"веса готовы за {time.time() - t0:.0f} с: " + sysinfo())
+    log(f"веса готовы ({path}) за {time.time() - t0:.0f} с: " + sysinfo())
 
     vram = torch.cuda.get_device_properties(0).total_memory / 2**30
     # Загрузка в RAM (~65 ГБ bf16) упирается в лимит памяти контейнера (SIGKILL без ошибки, проверено
