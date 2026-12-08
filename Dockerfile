@@ -1,6 +1,7 @@
 # RunPod Serverless воркер LTX-2.5 (видео + звук). Веса (~66 ГБ, gated) качаются при первом старте
 # на Network Volume (/runpod-volume/hf); нужен HF_TOKEN с принятой лицензией LTX-2.x Community.
-FROM pytorch/pytorch:2.8.0-cuda12.6-cudnn9-runtime
+# CUDA 12.8: нужна для Blackwell (RTX 5090 / RTX PRO 6000) — в EU-RO-1 других больших карт почти нет
+FROM pytorch/pytorch:2.8.0-cuda12.8-cudnn9-runtime
 ENV PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1 HF_HUB_ENABLE_HF_TRANSFER=1
 RUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
