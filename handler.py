@@ -114,7 +114,11 @@ try:
         # < 90 ГБ: трансформер храним в fp8, считаем в bf16 — вдвое меньше памяти
         t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
     t2v.vae.enable_tiling()
-    i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
+    # from_pipe() заново приводит все модули к одному dtype — на 96 ГБ это OOM, а fp8-хранение ломает.
+    # Собираем второй конвейер из тех же объектов, без копий и преобразований.
+    import inspect
+    _need = set(inspect.signature(LTX2ImageToVideoPipeline.__init__).parameters) - {"self"}
+    i2v = LTX2ImageToVideoPipeline(**{k: v for k, v in t2v.components.items() if k in _need})
     OFFLOAD = not ON_GPU
     _active = [None]
 
