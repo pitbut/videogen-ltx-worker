@@ -1,0 +1,116 @@
+"""RunPod Serverless воркер: LTX-2.5 distilled (Lightricks) — текст→видео и картинка→видео со звуком.
+
+Лицензия весов: LTX-2.x Community License (бесплатно при выручке < $10 млн/год), см. LICENSE-2_x.
+Вход совпадает с воркером Wan: mode, prompt, negative_prompt, width, height, num_frames (8k+1),
+seed, image_b64, callback_url. steps игнорируется: distilled-модель работает за 8 фиксированных шагов.
+"""
+import base64, io, os, tempfile, time, traceback
+
+VOL = "/runpod-volume"
+if os.path.isdir(VOL):
+    os.environ.setdefault("HF_HOME", f"{VOL}/hf")
+os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+
+import requests
+import runpod
+import torch
+from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
+from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
+from diffusers.utils import encode_video
+from huggingface_hub import snapshot_download
+from PIL import Image
+
+REPO = os.environ.get("MODEL_ID", "Lightricks/LTX-2.5-Diffusers")
+FPS = 24.0
+
+t0 = time.time()
+# transformer_full — недистиллированная dev-версия (+~44 ГБ), нам не нужна
+path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=["transformer_full/*"])
+print(f"[worker] веса готовы за {time.time() - t0:.0f} с", flush=True)
+
+t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16)
+# трансформер 22B: храним в fp8, считаем в bf16 — ~22 ГБ вместо ~44
+t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
+t2v.vae.enable_tiling()
+i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
+
+vram = torch.cuda.get_device_properties(0).total_memory / 2**30
+OFFLOAD = vram < 70 or os.environ.get("OFFLOAD") == "1"
+_active = [None]
+
+
+def pick(pipe):
+    """Конвейеры делят веса; хуки выгрузки на CPU ставим на тот, что нужен сейчас."""
+    if OFFLOAD and _active[0] is not pipe:
+        pipe.enable_model_cpu_offload()
+        _active[0] = pipe
+    return pipe
+
+
+if OFFLOAD:
+    pick(t2v)
+    mode_info = "cpu-offload"
+else:
+    t2v.to("cuda")
+    mode_info = "full-gpu"
+print(f"[worker] загружено за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, "
+      f"{mode_info}", flush=True)
+
+# distilled: CFG/STG/modality-guidance выключены — один проход модели на шаг
+DISTILLED = dict(sigmas=DISTILLED_SIGMA_VALUES, guidance_scale=1.0, audio_guidance_scale=1.0,
+                 stg_scale=0.0, audio_stg_scale=0.0, modality_scale=1.0, audio_modality_scale=1.0)
+
+
+def handler(job):
+    inp = job["input"]
+    t = time.time()
+    stage = "подготовка"
+    torch.cuda.reset_peak_memory_stats()
+    try:
+        w = int(inp.get("width", 1280)) // 32 * 32
+        h = int(inp.get("height", 704)) // 32 * 32
+        frames = int(inp.get("num_frames", 121))
+        frames = max(9, min(241, (frames - 1) // 8 * 8 + 1))
+        g = torch.Generator("cpu").manual_seed(int(inp.get("seed", 0)))
+        kw = dict(prompt=inp["prompt"], height=h, width=w, num_frames=frames, frame_rate=FPS, generator=g,
+                  output_type="np", return_dict=False, **DISTILLED)
+        stage = "генерация"
+        if inp.get("mode") == "i2v":
+            img = Image.open(io.BytesIO(base64.b64decode(inp["image_b64"]))).convert("RGB").resize((w, h))
+            pipe = pick(i2v)
+            video, audio = pipe(image=img, **kw)
+        else:
+            pipe = pick(t2v)
+            video, audio = pipe(**kw)
+        stage = "кодирование mp4"
+        with tempfile.NamedTemporaryFile(suffix=".mp4") as f:
+            encode_video(video[0], fps=FPS, audio=audio[0].float().cpu(),
+                         audio_sample_rate=pipe.vocoder.config.output_sampling_rate, output_path=f.name)
+            data = open(f.name, "rb").read()
+        secs = round(time.time() - t, 1)
+        print(f"[worker] {inp.get('mode')} {w}x{h} {frames}f — {secs} с, {len(data) // 1024} КБ, "
+              f"пик {torch.cuda.max_memory_allocated() / 2**30:.1f} ГБ", flush=True)
+        cb = inp.get("callback_url")
+        if cb:
+            for attempt in range(3):
+                try:
+                    r = requests.post(cb, data=data, headers={"Content-Type": "video/mp4"}, timeout=120)
+                    if r.status_code < 300:
+                        return {"uploaded": True, "seconds": secs}
+                    print("[worker] callback", r.status_code, r.text[:200], flush=True)
+                    if r.status_code in (403, 409):
+                        break
+                except Exception as e:
+                    print("[worker] callback error", repr(e), flush=True)
+                time.sleep(3)
+        return {"uploaded": False, "seconds": secs, "video_b64": base64.b64encode(data).decode()}
+    except Exception as e:
+        traceback.print_exc()
+        mem = f"{torch.cuda.max_memory_allocated() / 2**30:.1f}/{vram:.0f} ГБ"
+        return {"error": f"[{stage}, {mode_info}, пик {mem}] {type(e).__name__}: {e}"[:500]}
+    finally:
+        torch.cuda.empty_cache()
+
+
+runpod.serverless.start({"handler": handler})
