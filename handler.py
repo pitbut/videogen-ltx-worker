@@ -31,7 +31,13 @@ def log(msg: str):
 def sysinfo() -> str:
     du = shutil.disk_usage(VOL) if os.path.isdir(VOL) else None
     mem = {l.split(':')[0]: int(l.split()[1]) // 2**20 for l in open('/proc/meminfo') if l.startswith(('MemTotal', 'MemAvailable'))}
-    return (f"volume {'нет' if not du else f'{du.used / 2**30:.0f}/{du.total / 2**30:.0f} ГБ'}, "
+    try:   # реальный лимит контейнера (cgroup), а не память всей машины
+        lim = open("/sys/fs/cgroup/memory.max").read().strip()
+        cur = int(open("/sys/fs/cgroup/memory.current").read()) / 2**30
+        cg = f"контейнер {cur:.0f}/{'∞' if lim == 'max' else f'{int(lim) / 2**30:.0f}'} ГБ, "
+    except Exception:
+        cg = ""
+    return (cg + f"volume {'нет' if not du else f'{du.used / 2**30:.0f}/{du.total / 2**30:.0f} ГБ'}, "
             f"RAM {mem.get('MemAvailable')}/{mem.get('MemTotal')} ГБ, "
             f"/tmp свободно {shutil.disk_usage('/tmp').free / 2**30:.0f} ГБ")
 
@@ -74,14 +80,19 @@ try:
     _done.set()
     log(f"веса готовы за {time.time() - t0:.0f} с: " + sysinfo())
 
-    t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16, prompt_enhancer=None)
-    log(f"конвейер загружен в RAM за {time.time() - t0:.0f} с: " + sysinfo())
-    # трансформер 22B: храним в fp8, считаем в bf16 — вдвое меньше видеопамяти
-    t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
+    vram = torch.cuda.get_device_properties(0).total_memory / 2**30
+    # Загрузка в RAM (~65 ГБ bf16) упирается в лимит памяти контейнера (SIGKILL без ошибки, проверено
+    # на RTX PRO 6000). Поэтому на картах >= 70 ГБ веса грузятся сразу в видеопамять.
+    ON_GPU = vram >= 70 and os.environ.get("OFFLOAD") != "1"
+    t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16, prompt_enhancer=None,
+                                       **({"device_map": "cuda"} if ON_GPU else {}))
+    log(f"конвейер загружен ({'GPU' if ON_GPU else 'RAM'}) за {time.time() - t0:.0f} с: " + sysinfo())
+    if vram < 90:
+        # < 90 ГБ: трансформер храним в fp8, считаем в bf16 — вдвое меньше памяти
+        t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
     t2v.vae.enable_tiling()
     i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
-    vram = torch.cuda.get_device_properties(0).total_memory / 2**30
-    OFFLOAD = vram < 70 or os.environ.get("OFFLOAD") == "1"
+    OFFLOAD = not ON_GPU
     _active = [None]
 
 
@@ -97,9 +108,7 @@ try:
         pick(t2v)
         mode_info = "cpu-offload"
     else:
-        log("перенос на GPU…")
-        t2v.to("cuda")
-        mode_info = "full-gpu"
+        mode_info = "full-gpu" + (" fp8" if vram < 90 else " bf16")
     log(f"готов за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, {mode_info}")
     log("перенос на GPU / запуск обработчика")
 except BaseException as e:
