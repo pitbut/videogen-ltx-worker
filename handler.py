@@ -81,25 +81,16 @@ try:
             du = shutil.disk_usage(LOCAL if os.path.isdir(LOCAL) else "/").used / 2**30
             log(f"загрузка весов, {time.time() - t0:.0f} с, локальный диск занят {du:.0f} ГБ: " + sysinfo())
     threading.Thread(target=_progress, daemon=True).start()
-    if os.path.exists(GV_DONE):
-        path = GV_DIR   # уже лежат на томе — читаем оттуда
-    else:
-        local = os.path.join(LOCAL, "ltx-2.5-diffusers")
+    # Чтение с Global volume (объектное хранилище) медленное: ~19 мин на 66 ГБ против ~30 с скачивания
+    # с Hugging Face на локальный диск. Поэтому основной путь — HF → /models, том — запасной.
+    local = os.path.join(LOCAL, "ltx-2.5-diffusers")
+    try:
         path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE, local_dir=local)
-        log(f"скачано на локальный диск за {time.time() - t0:.0f} с, копирую на том: " + sysinfo())
-        if os.path.isdir(VOL):
-            n = 0
-            for root, _, files in os.walk(local):
-                if "/.cache" in root or root.endswith(".cache"):
-                    continue
-                for f in files:
-                    src = os.path.join(root, f)
-                    dst = os.path.join(GV_DIR, os.path.relpath(src, local))
-                    os.makedirs(os.path.dirname(dst), exist_ok=True)
-                    shutil.copyfile(src, dst)   # без copy2: права/время том не хранит
-                    n += 1
-            open(GV_DONE, "w").write(time.strftime("%F %T"))   # метка — последней
-            log(f"скопировано на том {n} файлов за {time.time() - t0:.0f} с")
+    except Exception as e:
+        if not os.path.exists(GV_DONE):
+            raise
+        log(f"HF недоступен ({e!r:.300}), беру веса с тома (медленно)")
+        path = GV_DIR
     _done.set()
     log(f"веса готовы ({path}) за {time.time() - t0:.0f} с: " + sysinfo())
 
