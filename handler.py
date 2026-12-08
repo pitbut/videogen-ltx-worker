@@ -12,31 +12,69 @@ if os.path.isdir(VOL):
 os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
 
+import shutil, threading
+
 import requests
-import runpod
-import torch
-from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
-from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
-from diffusers.utils import encode_video
-from huggingface_hub import snapshot_download
-from PIL import Image
 
-REPO = os.environ.get("MODEL_ID", "Lightricks/LTX-2.5-Diffusers")
-FPS = 24.0
+LOG_URL = os.environ.get("LOG_URL")   # сайт принимает журнал: логи RunPod нашему ключу недоступны
 
-t0 = time.time()
-# В репозитории лишнее: dev-трансформер, дубли шардов (index ссылается на 4-шардовый трансформер и
-# 2-шардовые connectors), prompt-enhancer, LoRA, апскейлеры. Качаем только нужное (~66 ГБ из ~170).
-IGNORE = ["transformer_full/*", "transformer/*-of-00008.safetensors", "connectors/diffusion_pytorch_model.safetensors",
-          "prompt_enhancer/*", "*lora*", "latent_upsampler/*", "temporal_latent_upsampler/*"]
-path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE)
-print(f"[worker] веса готовы за {time.time() - t0:.0f} с", flush=True)
 
-t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16, prompt_enhancer=None)
-# трансформер 22B: храним в fp8, считаем в bf16 — ~22 ГБ вместо ~44
-t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
-t2v.vae.enable_tiling()
-i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
+def log(msg: str):
+    print(f"[worker] {msg}", flush=True)
+    if LOG_URL:
+        try:
+            requests.post(LOG_URL, data=f"{os.environ.get('RUNPOD_POD_ID', '?')}: {msg}".encode(), timeout=10)
+        except Exception:
+            pass
+
+
+def sysinfo() -> str:
+    du = shutil.disk_usage(VOL) if os.path.isdir(VOL) else None
+    mem = {l.split(':')[0]: int(l.split()[1]) // 2**20 for l in open('/proc/meminfo') if l.startswith(('MemTotal', 'MemAvailable'))}
+    return (f"volume {'нет' if not du else f'{du.used / 2**30:.0f}/{du.total / 2**30:.0f} ГБ'}, "
+            f"RAM {mem.get('MemAvailable')}/{mem.get('MemTotal')} ГБ, "
+            f"/tmp свободно {shutil.disk_usage('/tmp').free / 2**30:.0f} ГБ")
+
+
+try:
+    log("старт: " + sysinfo())
+    import runpod
+    import torch
+    from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
+    from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
+    from diffusers.utils import encode_video
+    from huggingface_hub import snapshot_download
+    from PIL import Image
+    log(f"GPU {torch.cuda.get_device_name(0)}, импорты ок")
+
+    REPO = os.environ.get("MODEL_ID", "Lightricks/LTX-2.5-Diffusers")
+    FPS = 24.0
+
+    t0 = time.time()
+    # В репозитории лишнее: dev-трансформер, дубли шардов (index ссылается на 4-шардовый трансформер и
+    # 2-шардовые connectors), prompt-enhancer, LoRA, апскейлеры. Качаем только нужное (~66 ГБ из ~170).
+    IGNORE = ["transformer_full/*", "transformer/*-of-00008.safetensors", "connectors/diffusion_pytorch_model.safetensors",
+              "prompt_enhancer/*", "*lora*", "latent_upsampler/*", "temporal_latent_upsampler/*"]
+    _done = threading.Event()
+
+    def _progress():
+        while not _done.wait(60):
+            log(f"загрузка весов, {time.time() - t0:.0f} с: " + sysinfo())
+    threading.Thread(target=_progress, daemon=True).start()
+    path = snapshot_download(REPO, token=os.environ.get("HF_TOKEN"), ignore_patterns=IGNORE)
+    _done.set()
+    log(f"веса готовы за {time.time() - t0:.0f} с: " + sysinfo())
+
+    t2v = LTX2Pipeline.from_pretrained(path, torch_dtype=torch.bfloat16, prompt_enhancer=None)
+    log(f"конвейер загружен в RAM за {time.time() - t0:.0f} с: " + sysinfo())
+    # трансформер 22B: храним в fp8, считаем в bf16 — вдвое меньше видеопамяти
+    t2v.transformer.enable_layerwise_casting(storage_dtype=torch.float8_e4m3fn, compute_dtype=torch.bfloat16)
+    t2v.vae.enable_tiling()
+    i2v = LTX2ImageToVideoPipeline.from_pipe(t2v)
+except BaseException as e:
+    import traceback
+    log("ОШИБКА ЗАПУСКА: " + "".join(traceback.format_exception(e))[-6000:])
+    raise
 
 vram = torch.cuda.get_device_properties(0).total_memory / 2**30
 OFFLOAD = vram < 70 or os.environ.get("OFFLOAD") == "1"
@@ -57,8 +95,7 @@ if OFFLOAD:
 else:
     t2v.to("cuda")
     mode_info = "full-gpu"
-print(f"[worker] загружено за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, "
-      f"{mode_info}", flush=True)
+log(f"готов за {time.time() - t0:.0f} с, GPU {torch.cuda.get_device_name(0)} {vram:.0f} ГБ, {mode_info}")
 
 # distilled: CFG/STG/modality-guidance выключены — один проход модели на шаг
 DISTILLED = dict(sigmas=DISTILLED_SIGMA_VALUES, guidance_scale=1.0, audio_guidance_scale=1.0,
@@ -92,8 +129,8 @@ def handler(job):
                          audio_sample_rate=pipe.vocoder.config.output_sampling_rate, output_path=f.name)
             data = open(f.name, "rb").read()
         secs = round(time.time() - t, 1)
-        print(f"[worker] {inp.get('mode')} {w}x{h} {frames}f — {secs} с, {len(data) // 1024} КБ, "
-              f"пик {torch.cuda.max_memory_allocated() / 2**30:.1f} ГБ", flush=True)
+        log(f"{inp.get('mode')} {w}x{h} {frames}f — {secs} с, {len(data) // 1024} КБ, "
+            f"пик {torch.cuda.max_memory_allocated() / 2**30:.1f} ГБ")
         cb = inp.get("callback_url")
         if cb:
             for attempt in range(3):
@@ -109,7 +146,7 @@ def handler(job):
                 time.sleep(3)
         return {"uploaded": False, "seconds": secs, "video_b64": base64.b64encode(data).decode()}
     except Exception as e:
-        traceback.print_exc()
+        log("ОШИБКА задания: " + traceback.format_exc()[-4000:])
         mem = f"{torch.cuda.max_memory_allocated() / 2**30:.1f}/{vram:.0f} ГБ"
         return {"error": f"[{stage}, {mode_info}, пик {mem}] {type(e).__name__}: {e}"[:500]}
     finally:
