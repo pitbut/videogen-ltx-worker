@@ -2,7 +2,8 @@
 
 Лицензия весов: LTX-2.x Community License (бесплатно при выручке < $10 млн/год), см. LICENSE-2_x.
 Вход совпадает с воркером Wan: mode, prompt, negative_prompt, width, height, num_frames (8k+1),
-seed, image_b64, callback_url. steps игнорируется: distilled-модель работает за 8 фиксированных шагов.
+seed, image_b64, callback_url. Плюс раскадровка: mode=images (кадры FLUX.2 klein 4B, Apache 2.0)
+и mode=kf (видео от first_b64 к last_b64). steps игнорируется: distilled-модель работает за 8 фиксированных шагов.
 """
 import base64, io, os, tempfile, time, traceback
 
@@ -59,7 +60,8 @@ try:
     log("старт: " + sysinfo())
     import runpod
     import torch
-    from diffusers import LTX2ImageToVideoPipeline, LTX2Pipeline
+    from diffusers import Flux2KleinPipeline, LTX2ConditionPipeline, LTX2ImageToVideoPipeline, LTX2Pipeline
+    from diffusers.pipelines.ltx2.pipeline_ltx2_condition import LTX2VideoCondition
     from diffusers.pipelines.ltx2.utils import DISTILLED_SIGMA_VALUES
     from diffusers.utils import encode_video
     from huggingface_hub import snapshot_download
@@ -91,6 +93,10 @@ try:
             raise
         log(f"HF недоступен ({e!r:.300}), беру веса с тома (медленно)")
         path = GV_DIR
+    # Кадры раскадровки: FLUX.2 klein 4B (Apache 2.0) — рисует с нуля и по опорным картинкам, ~16 ГБ
+    KLEIN = os.environ.get("IMAGE_MODEL_ID", "black-forest-labs/FLUX.2-klein-4B")
+    kpath = snapshot_download(KLEIN, token=os.environ.get("HF_TOKEN"), local_dir=os.path.join(LOCAL, "flux2-klein"),
+                              ignore_patterns=["flux-2-klein-4b.safetensors", "*.jpg"])
     _done.set()
     log(f"веса готовы ({path}) за {time.time() - t0:.0f} с: " + sysinfo())
 
@@ -110,19 +116,25 @@ try:
     import inspect
     _need = set(inspect.signature(LTX2ImageToVideoPipeline.__init__).parameters) - {"self"}
     i2v = LTX2ImageToVideoPipeline(**{k: v for k, v in t2v.components.items() if k in _need})
+    _need = set(inspect.signature(LTX2ConditionPipeline.__init__).parameters) - {"self"}
+    kfp = LTX2ConditionPipeline(**{k: v for k, v in t2v.components.items() if k in _need})
+    img_pipe = Flux2KleinPipeline.from_pretrained(kpath, torch_dtype=torch.bfloat16,
+                                                  **({"device_map": "cuda"} if ON_GPU else {}))
+    log(f"FLUX.2 klein загружен за {time.time() - t0:.0f} с")
     OFFLOAD = not ON_GPU
     _active = [None]
 
 
     def pick(pipe):
         """Конвейеры делят веса; хуки выгрузки на CPU ставим на тот, что нужен сейчас."""
-        if OFFLOAD and _active[0] is not pipe:
+        if OFFLOAD and _active[0] is not pipe and pipe is not img_pipe:
             pipe.enable_model_cpu_offload()
             _active[0] = pipe
         return pipe
 
 
     if OFFLOAD:
+        img_pipe.enable_model_cpu_offload()
         pick(t2v)
         mode_info = "cpu-offload"
     else:
@@ -140,8 +152,52 @@ DISTILLED = dict(sigmas=DISTILLED_SIGMA_VALUES, guidance_scale=1.0, audio_guidan
                  stg_scale=0.0, audio_stg_scale=0.0, modality_scale=1.0, audio_modality_scale=1.0)
 
 
+def b64img(s: str, w: int, h: int) -> "Image.Image":
+    from PIL import ImageOps
+    im = Image.open(io.BytesIO(base64.b64decode(s))).convert("RGB")
+    return ImageOps.fit(im, (w, h), Image.LANCZOS)
+
+
+def jpeg_b64(im) -> str:
+    b = io.BytesIO()
+    im.save(b, "JPEG", quality=92)
+    return base64.b64encode(b.getvalue()).decode()
+
+
+def make_images(inp):
+    """Кадры раскадровки по очереди. refs: [{"out": k}] — кадр k из этого же задания, [{"b64": ...}] — картинка.
+    С опорными картинками klein сохраняет героев и стиль, без них — рисует с нуля."""
+    t = time.time()
+    w = int(inp.get("width", 1280)) // 16 * 16
+    h = int(inp.get("height", 704)) // 16 * 16
+    outs = []
+    for fr in inp["frames"][:24]:
+        refs = []
+        for r in (fr.get("refs") or [])[:4]:
+            if "out" in r and 0 <= int(r["out"]) < len(outs):
+                refs.append(outs[int(r["out"])])
+            elif r.get("b64"):
+                refs.append(b64img(r["b64"], w, h))
+        g = torch.Generator("cpu").manual_seed(int(fr.get("seed", 0)))
+        im = img_pipe(prompt=fr["prompt"], image=refs or None, width=w, height=h, num_inference_steps=4,
+                      guidance_scale=1.0, generator=g).images[0]
+        outs.append(im)
+    secs = round(time.time() - t, 1)
+    log(f"images {w}x{h} x{len(outs)} — {secs} с, пик {torch.cuda.max_memory_allocated() / 2**30:.1f} ГБ")
+    return {"images": [jpeg_b64(im) for im in outs], "seconds": secs}
+
+
 def handler(job):
     inp = job["input"]
+    if inp.get("mode") == "images":
+        torch.cuda.reset_peak_memory_stats()
+        try:
+            return make_images(inp)
+        except Exception as e:
+            log("ОШИБКА кадров: " + traceback.format_exc()[-4000:])
+            return {"error": f"{type(e).__name__}: {e}"[:500]}
+        finally:
+            torch.cuda.empty_cache()
     t = time.time()
     stage = "подготовка"
     torch.cuda.reset_peak_memory_stats()
@@ -154,7 +210,14 @@ def handler(job):
         kw = dict(prompt=inp["prompt"], height=h, width=w, num_frames=frames, frame_rate=FPS, generator=g,
                   output_type="np", return_dict=False, **DISTILLED)
         stage = "генерация"
-        if inp.get("mode") == "i2v":
+        if inp.get("mode") == "kf":
+            # сцена раскадровки: от первого кадра к последнему (последний необязателен)
+            conds = [LTX2VideoCondition(frames=b64img(inp["first_b64"], w, h), index=0, strength=1.0)]
+            if inp.get("last_b64"):
+                conds.append(LTX2VideoCondition(frames=b64img(inp["last_b64"], w, h), index=-1, strength=1.0))
+            pipe = pick(kfp)
+            video, audio = pipe(conditions=conds, **kw)
+        elif inp.get("mode") == "i2v":
             img = Image.open(io.BytesIO(base64.b64decode(inp["image_b64"]))).convert("RGB").resize((w, h))
             pipe = pick(i2v)
             video, audio = pipe(image=img, **kw)
